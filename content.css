@@ -1,0 +1,89 @@
+/* Audio-only toggle button, desktop and mobile. */
+.yao-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.yao-toggle svg {
+  width: 22px;
+  height: 22px;
+  fill: currentColor;
+  pointer-events: none;
+}
+
+.yao-scoop {
+  fill: none;
+}
+
+.yao-toggle[aria-pressed="true"] .yao-scoop,
+.yao-float[aria-pressed="true"] .yao-scoop {
+  fill: currentColor;
+}
+
+.yao-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.yao-float {
+  position: fixed;
+  left: 18px;
+  bottom: 130px;
+  z-index: 2147483646;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: rgba(32, 32, 32, 0.78);
+  color: #bdbdbd;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.yao-float svg {
+  width: 30px;
+  height: 30px;
+  fill: currentColor;
+  pointer-events: none;
+}
+
+.yao-float:disabled {
+  opacity: 0.55;
+}
+
+.yao-float-hidden {
+  display: none !important;
+}
+
+.yao-unavailable {
+  color: #f44336 !important;
+}
+
+.yao-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 96px;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  max-width: 90vw;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(20, 20, 20, 0.92);
+  color: #ffffff;
+  font: 13px/1.4 system-ui, sans-serif;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}

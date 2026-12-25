@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Audio Only Mode for YouTube — Options</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main class="yao-options">
+    <h1>Audio Only Mode for YouTube</h1>
+
+    <label class="yao-option">
+      <input type="checkbox" id="audioOnly">
+      <span>
+        <strong>Audio-only mode</strong>
+        <small>Default state for new videos. Existing tabs only update their button state.</small>
+      </span>
+    </label>
+
+    <label class="yao-option">
+      <input type="checkbox" id="blockVideoRequests">
+      <span>
+        <strong>Block video media requests</strong>
+        <small>Prevents video-only googlevideo downloads while a tab is actively in audio-only mode.</small>
+      </span>
+    </label>
+
+    <label class="yao-option">
+      <input type="checkbox" id="debugLogs">
+      <span>
+        <strong>Verbose console logging</strong>
+        <small>Logs audio resolution, track selection, playback switching and recovery details.</small>
+      </span>
+    </label>
+
+    <p id="status" class="yao-status" role="status"></p>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>
