@@ -8,7 +8,10 @@ const DEFAULTS = {
   audioOnly: false,
   blockVideoRequests: true,
   debugLogs: false,
+  dataSavedBytes: 0,
 };
+const DATA_SAVED_KEY = 'dataSavedBytes';
+const DATA_SAVED_FLUSH_MS = 1000;
 
 const AUDIO_ITAGS = new Set([139, 140, 141, 171, 249, 250, 251, 256, 258]);
 
@@ -16,6 +19,11 @@ let audioOnlyCache = null;
 let blockVideosCache = true;
 let debugLogging = false;
 let cacheReady = false;
+let savedBytesCache = 0;
+let pendingSavedBytes = 0;
+let savedBytesFlushTimer = null;
+let savedBytesWriteCount = 0;
+let savedBytesSaveChain = Promise.resolve();
 
 // tabId -> Set of active frameIds that currently need video blocking.
 const activeFrames = new Map();
@@ -42,6 +50,7 @@ const initialized = (async () => {
     audioOnlyCache = stored.audioOnly === true;
     blockVideosCache = stored.blockVideoRequests !== false;
     debugLogging = stored.debugLogs === true;
+    savedBytesCache = Math.max(0, Number(stored.dataSavedBytes) || 0);
   } catch (err) {
     audioOnlyCache = false;
     blockVideosCache = true;
@@ -76,15 +85,24 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (Object.prototype.hasOwnProperty.call(changes, 'debugLogs')) {
     debugLogging = changes.debugLogs.newValue === true;
   }
+  if (Object.prototype.hasOwnProperty.call(changes, DATA_SAVED_KEY)) {
+    const next = Math.max(0, Number(changes[DATA_SAVED_KEY].newValue) || 0);
+    if (!pendingSavedBytes && !savedBytesFlushTimer && !savedBytesWriteCount) {
+      savedBytesCache = next;
+    }
+  }
 });
 
 browser.runtime.onInstalled.addListener(({ reason }) => {
   if (reason !== 'install') return;
-  browser.storage.local.get(DEFAULTS).then((stored) => {
+  const keys = Object.keys(DEFAULTS);
+  browser.storage.local.get(keys).then((stored) => {
     const missing = {};
-    if (stored.audioOnly === undefined) missing.audioOnly = DEFAULTS.audioOnly;
-    if (stored.blockVideoRequests === undefined) missing.blockVideoRequests = DEFAULTS.blockVideoRequests;
-    if (stored.debugLogs === undefined) missing.debugLogs = DEFAULTS.debugLogs;
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(stored, key)) {
+        missing[key] = DEFAULTS[key];
+      }
+    }
     if (Object.keys(missing).length) return browser.storage.local.set(missing);
     return undefined;
   }).catch(() => {});
@@ -135,6 +153,49 @@ function isYouTubeDocument(details) {
   }
 }
 
+function estimateBlockedBytes(url) {
+  try {
+    const parsed = new URL(url);
+    const range = parsed.searchParams.get('range');
+    if (range) {
+      const match = /^(\d+)-(\d+)$/.exec(range);
+      if (match) {
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+          return end - start + 1;
+        }
+      }
+    }
+    const length = Number(parsed.searchParams.get('clen'));
+    if (Number.isFinite(length) && length > 0) return length;
+  } catch (err) { /* ignore */ }
+  return 0;
+}
+
+function flushSavedBytes() {
+  savedBytesFlushTimer = null;
+  const amount = pendingSavedBytes;
+  pendingSavedBytes = 0;
+  if (!amount) return;
+
+  savedBytesCache = Math.max(0, Number(savedBytesCache) || 0) + amount;
+  const value = savedBytesCache;
+  savedBytesWriteCount++;
+  savedBytesSaveChain = savedBytesSaveChain
+    .catch(() => {})
+    .then(() => browser.storage.local.set({ [DATA_SAVED_KEY]: value }))
+    .catch((err) => { bgLog('could not persist data counter:', err); })
+    .finally(() => { savedBytesWriteCount = Math.max(0, savedBytesWriteCount - 1); });
+}
+
+function addSavedBytes(bytes) {
+  if (!(bytes > 0)) return;
+  pendingSavedBytes += bytes;
+  if (savedBytesFlushTimer) return;
+  savedBytesFlushTimer = setTimeout(flushSavedBytes, DATA_SAVED_FLUSH_MS);
+}
+
 function isVideoOnlyMediaRequest(url) {
   try {
     const parsed = new URL(url);
@@ -163,6 +224,7 @@ browser.webRequest.onBeforeRequest.addListener(
       if (!isYouTubeDocument(details)) return {};
       if (!isVideoOnlyMediaRequest(details.url)) return {};
       bgLog('blocked video request in tab', details.tabId);
+      addSavedBytes(estimateBlockedBytes(details.url));
       return { cancel: true };
     };
 

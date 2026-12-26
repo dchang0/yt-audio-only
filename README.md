@@ -10,7 +10,7 @@ A Firefox extension (Manifest V3) that plays YouTube videos as audio-only to sav
 - Uses the page's existing player response first, with a custom player API fallback when the page response has no direct audio URLs.
 - Recovers from expired/403/stalled audio streams with retries and falls back to normal video playback if needed.
 - Blocks video-only googlevideo media requests while audio-only is enabled.
-- Toggle state is stored locally and UI-synced across tabs without controlling playback in other tabs.
+- The toggle state is saved as the default for newly loaded pages; each existing tab keeps its own runtime mode.
 
 ## Install locally (Floorp/Firefox)
 
@@ -45,9 +45,9 @@ Open the extension's options page from the browser add-ons manager:
 ## Additional behavior
 
 - Works in embedded YouTube iframes (`all_frames` enabled), with per-frame activity reporting so blocking is scoped to tabs that are actively using audio-only.
-- Keeps playback alive when the tab is hidden, ignores media-session pause requests, and auto-dismisses YouTube "continue watching"/error prompts.
+- Keeps playback alive when the tab is hidden and auto-dismisses YouTube "continue watching"/error prompts.
 - If audio-only fails for a video, the extension notifies you with a brief toast, stops blocking video for that tab, and restores normal video playback.
-- Toggle state is UI-synced across tabs but never starts/stops playback in other tabs.
+- Changing the setting in one tab never starts or stops playback in other tabs; it only affects newly loaded pages.
 
 ## License
 

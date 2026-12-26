@@ -5,6 +5,7 @@
 'use strict';
 
 const STORAGE_KEY = 'audioOnly';
+const DATA_SAVED_KEY = 'dataSavedBytes';
 const AUDIO_ITAG_PRIORITY = [139, 249, 140, 250, 251, 171, 141, 256, 258];
 const PLAYER_API_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 const PLAYER_REQUEST_TIMEOUT_MS = 8000;
@@ -29,7 +30,11 @@ function logWarn(...args) {
 // State
 // ---------------------------------------------------------------------------
 
+// Runtime mode for this tab. The stored value is only the default for newly
+// loaded pages; changing it in another tab must not alter playback here.
 let audioOnly = false;
+let storedAudioOnly = false;
+let dataSavedBytes = 0;
 let storageLoaded = false;
 let reportedActive = false;
 let fallbackNoticeId = null;
@@ -48,6 +53,10 @@ let stallTimer = null;
 let visitorData = null;
 let baseJsPromise = null;
 let baseJsInfo = null;
+let qualityMenuToken = 0;
+let lastUserPauseAt = 0;
+let pendingPlayControlWasPaused = null;
+let gestureWaitCleanup = null;
 
 function emptyAudioState(videoId = null) {
   return {
@@ -92,10 +101,12 @@ function clearStallTimer() {
 // ---------------------------------------------------------------------------
 
 function loadStoredFlag() {
-  return browser.storage.local.get([STORAGE_KEY, 'debugLogs'])
+  return browser.storage.local.get([STORAGE_KEY, 'debugLogs', DATA_SAVED_KEY])
     .then((result) => {
-      audioOnly = result[STORAGE_KEY] === true;
+      storedAudioOnly = result[STORAGE_KEY] === true;
+      audioOnly = storedAudioOnly;
       debugLogs = result.debugLogs === true;
+      dataSavedBytes = Math.max(0, Number(result[DATA_SAVED_KEY]) || 0);
       storageLoaded = true;
       syncButtons();
       return audioOnly;
@@ -112,13 +123,13 @@ browser.storage.onChanged.addListener((changes, area) => {
   if (Object.prototype.hasOwnProperty.call(changes, 'debugLogs')) {
     debugLogs = changes.debugLogs.newValue === true;
   }
+  if (Object.prototype.hasOwnProperty.call(changes, DATA_SAVED_KEY)) {
+    dataSavedBytes = Math.max(0, Number(changes[DATA_SAVED_KEY].newValue) || 0);
+    syncButtons();
+  }
   if (!Object.prototype.hasOwnProperty.call(changes, STORAGE_KEY)) return;
-  const next = changes[STORAGE_KEY].newValue === true;
-  if (next === audioOnly) return;
-  audioOnly = next;
-  syncButtons();
-  if (!next) reportActivity(false);
-  logInfo('audio-only flag synced from another tab (UI only):', next);
+  storedAudioOnly = changes[STORAGE_KEY].newValue === true;
+  logInfo('stored audio-only default synced from another tab:', storedAudioOnly);
 });
 
 function hasPlayerContext() {
@@ -157,12 +168,13 @@ function showToast(message) {
 // DOM helpers
 // ---------------------------------------------------------------------------
 
-function nextFrame() {
-  return new Promise((resolve) => requestAnimationFrame(resolve));
-}
-
 function getMediaElement() {
-  return document.querySelector('video.html5-main-video') || document.querySelector('video');
+  const main = document.querySelector('#movie_player video.html5-main-video') ||
+    document.querySelector('#movie_player video');
+  if (main) return main;
+  const videos = Array.from(document.querySelectorAll('video.html5-main-video, video'));
+  if (!videos.length) return null;
+  return videos.find((video) => !video.paused && !video.ended) || videos[0];
 }
 
 function getCurrentVideoId() {
@@ -203,9 +215,25 @@ function urlHasN(url) {
 // UI: desktop player button and mobile floating button
 // ---------------------------------------------------------------------------
 
+function formatDataSize(bytes) {
+  const value = Math.max(0, Number(bytes) || 0);
+  if (value < 1024) return `${Math.round(value)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let size = value / 1024;
+  let unit = 0;
+  while (unit < units.length - 1) {
+    const rounded = size >= 100 ? Math.round(size) : Number(size.toFixed(1));
+    if (rounded < 1024) break;
+    size /= 1024;
+    unit++;
+  }
+  return `${size >= 100 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
+}
+
 function syncButtons() {
   const unavailable = !!(fallbackNoticeId && fallbackNoticeId === lastVideoId);
   const buttons = document.querySelectorAll('#yao-toggle, #yao-float');
+  const savedText = ` · ${formatDataSize(dataSavedBytes)} data saved`;
   for (const button of buttons) {
     button.setAttribute('aria-pressed', audioOnly ? 'true' : 'false');
     button.classList.toggle('yao-unavailable', unavailable);
@@ -216,7 +244,7 @@ function syncButtons() {
       ? 'Audio-only unavailable for this video'
       : (audioOnly ? 'Audio-only: on' : 'Audio-only: off');
     button.setAttribute('aria-label', label);
-    button.title = titleText;
+    button.title = titleText + savedText;
   }
 }
 
@@ -321,6 +349,7 @@ async function handleToggleClick(button) {
   if (!storageLoaded) await loadStoredFlag();
 
   audioOnly = !audioOnly;
+  storedAudioOnly = audioOnly;
   syncButtons();
   button.disabled = true;
   setTimeout(() => {
@@ -333,6 +362,7 @@ async function handleToggleClick(button) {
 
   logInfo('toggle clicked; audio-only now:', audioOnly);
   if (audioOnly) {
+    qualityMenuToken++;
     const videoId = getCurrentVideoId();
     failedVideoId = null;
     failedReason = null;
@@ -352,13 +382,38 @@ document.addEventListener('click', (event) => {
   handleToggleClick(button);
 }, true);
 
-// If YouTube's play button does not start an already loaded audio source, try
-// resuming it shortly after the click (still within the user-activation window).
-document.addEventListener('click', (event) => {
-  if (!audioOnly) return;
+// Record play/pause intent on pointerdown too, since touch/mobile YouTube can
+// toggle playback before the subsequent click event fires.
+document.addEventListener('pointerdown', (event) => {
   const target = event.target;
   if (!target || typeof target.closest !== 'function') return;
   if (!target.closest('.ytp-play-button, .ytp-large-play-button, .ytp-cued-thumbnail-overlay')) return;
+  const video = getMediaElement();
+  pendingPlayControlWasPaused = {
+    time: Date.now(),
+    wasPaused: !video || video.paused,
+  };
+}, true);
+
+// If YouTube's play button does not start an already loaded audio source, try
+// resuming it shortly after the click (still within the user-activation window).
+document.addEventListener('click', (event) => {
+  const target = event.target;
+  if (!target || typeof target.closest !== 'function') return;
+  if (!target.closest('.ytp-play-button, .ytp-large-play-button, .ytp-cued-thumbnail-overlay')) return;
+  // The play button is a toggle. Only resume if playback was paused before the
+  // click; otherwise the click was an intentional pause and must not be undone.
+  const videoBeforeClick = getMediaElement();
+  let wasPausedBeforeClick = !videoBeforeClick || videoBeforeClick.paused;
+  if (pendingPlayControlWasPaused && Date.now() - pendingPlayControlWasPaused.time < 1000) {
+    wasPausedBeforeClick = pendingPlayControlWasPaused.wasPaused;
+  }
+  pendingPlayControlWasPaused = null;
+  if (!wasPausedBeforeClick) {
+    lastUserPauseAt = Date.now();
+    return;
+  }
+  if (!audioOnly) return;
   setTimeout(() => {
     if (!audioOnly) return;
     const video = getMediaElement();
@@ -699,10 +754,10 @@ async function getBaseJsInfo() {
   if (baseJsInfo) return baseJsInfo;
   if (baseJsPromise) return baseJsPromise;
 
-  baseJsPromise = (async () => {
+  const pending = (async () => {
     const deadline = Date.now() + 5000;
     while (!document.getElementById('movie_player') && Date.now() < deadline) {
-      await nextFrame();
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
     const player = document.getElementById('movie_player');
     if (!player) return null;
@@ -727,6 +782,10 @@ async function getBaseJsInfo() {
     }
   })();
 
+  baseJsPromise = pending.then((parsed) => {
+    if (!parsed) baseJsPromise = null;
+    return parsed;
+  });
   return baseJsPromise;
 }
 
@@ -776,7 +835,11 @@ function failResolution(videoId, reason, fatal) {
   logWarn('audio resolution failed:', videoId, reason);
   reportActivity(false);
   resumeIfWePaused(videoId);
-  if (fatal) showToast('Audio-only could not start for this video. Using normal video.');
+  if (fatal) {
+    fallbackNoticeId = videoId;
+    syncButtons();
+    showToast('Audio-only could not start for this video. Using normal video.');
+  }
 }
 
 async function resolveAudioSource(videoId) {
@@ -906,17 +969,49 @@ async function resolveAudioSource(videoId) {
 // Playback source switching
 // ---------------------------------------------------------------------------
 
+function cancelGestureWait() {
+  if (gestureWaitCleanup) {
+    const cleanup = gestureWaitCleanup;
+    gestureWaitCleanup = null;
+    cleanup();
+  }
+}
+
 function waitForGestureToResume(video) {
-  if (!video || video.dataset.yaoGestureWait === '1') return;
+  if (!audioOnly || !video || video.dataset.yaoGestureWait === '1') return;
+  cancelGestureWait();
   video.dataset.yaoGestureWait = '1';
-  const onGesture = () => {
-    document.removeEventListener('pointerdown', onGesture, true);
-    document.removeEventListener('keydown', onGesture, true);
-    delete video.dataset.yaoGestureWait;
-    if (audioOnly) resumePlayback(video);
+
+  const resumeAfterGesture = () => {
+    setTimeout(() => {
+      if (!audioOnly || !video.isConnected || !video.paused) return;
+      if (Date.now() - lastUserPauseAt < 800) return;
+      resumePlayback(video);
+    }, 180);
   };
-  document.addEventListener('pointerdown', onGesture, true);
-  document.addEventListener('keydown', onGesture, true);
+
+  const onPointer = (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const playTarget = target.closest('.ytp-play-button, .ytp-large-play-button, .ytp-cued-thumbnail-overlay, video.html5-main-video, video');
+    if (!playTarget) return;
+    cleanup();
+    resumeAfterGesture();
+  };
+  const onKey = (event) => {
+    if (event.key !== ' ' && event.key !== 'k' && event.key !== 'K') return;
+    cleanup();
+    resumeAfterGesture();
+  };
+  const cleanup = () => {
+    document.removeEventListener('pointerdown', onPointer, true);
+    document.removeEventListener('keydown', onKey, true);
+    delete video.dataset.yaoGestureWait;
+    if (gestureWaitCleanup === cleanup) gestureWaitCleanup = null;
+  };
+  gestureWaitCleanup = cleanup;
+  document.addEventListener('pointerdown', onPointer, true);
+  document.addEventListener('keydown', onKey, true);
 }
 
 function resumePlayback(video) {
@@ -944,13 +1039,14 @@ function resumePlayback(video) {
       if (retry && typeof retry.catch === 'function') retry.catch(() => {});
       setTimeout(() => {
         if (!audioOnly || !video.paused) return;
+        if (Date.now() - lastUserPauseAt < 1000) return;
         logInfo('playback paused after unmuting; waiting for user gesture');
         waitForGestureToResume(video);
       }, 150);
     }).catch((mutedErr) => {
       logWarn('muted playback blocked:', mutedErr);
       video.muted = wasMuted;
-      waitForGestureToResume(video);
+      if (audioOnly && Date.now() - lastUserPauseAt >= 1000) waitForGestureToResume(video);
     });
   });
 }
@@ -1007,11 +1103,14 @@ function resumeIfWePaused(videoId) {
   pausedByUsFor = null;
   const video = getMediaElement();
   if (video && video.paused) {
-    video.play().catch((err) => logWarn('could not resume video after resolution failure:', err));
+    logInfo('resuming normal video after audio resolution failure');
+    resumePlayback(video);
   }
 }
 
 function cancelPendingAudioWork() {
+  cancelGestureWait();
+  qualityMenuToken++;
   generation++;
   resolvingVideoId = null;
   if (activeFetchController) {
@@ -1084,6 +1183,11 @@ function reloadVideoInPlayer(videoId, startSeconds, wasPaused) {
 }
 
 function qualityMenuFallback(videoId, startSeconds, wasPaused) {
+  const token = ++qualityMenuToken;
+  const isCurrent = () =>
+    token === qualityMenuToken &&
+    videoId === getCurrentVideoId() &&
+    (!audioOnly || failedVideoId === videoId);
   const settingsButton = document.querySelector('.ytp-settings-button');
   if (!settingsButton) {
     logWarn('quality menu fallback unavailable: settings button missing');
@@ -1091,13 +1195,27 @@ function qualityMenuFallback(videoId, startSeconds, wasPaused) {
   }
   settingsButton.click();
 
+  const qualityLabel = /\bquality\b|qualit[ée]|calidad|qualit[àa]|qualidade|画质|畫質|品質|화질|качество|جودة|गुणवत्ता|কোয়ালিটি|คุณภาพ|chất lượng/i;
+  let openedQuality = false;
+
   setTimeout(() => {
+    if (!isCurrent()) return;
     const menu = document.querySelector('.ytp-panel-menu');
     const items = menu ? Array.from(menu.querySelectorAll('.ytp-menuitem')) : [];
-    if (items.length) items[items.length - 1].click();
+    const item = items.find((entry) => {
+      const label = ((entry.querySelector('.ytp-menuitem-label')?.textContent) || entry.textContent || '').trim();
+      return qualityLabel.test(label);
+    });
+    if (!item) {
+      logWarn('quality menu fallback aborted: quality menu item not found');
+      return;
+    }
+    openedQuality = true;
+    item.click();
   }, 200);
 
   setTimeout(() => {
+    if (!openedQuality || !isCurrent()) return;
     const menu = document.querySelector('.ytp-panel-menu');
     const items = menu ? Array.from(menu.querySelectorAll('.ytp-menuitem')) : [];
     if (!items.length) return;
@@ -1108,20 +1226,23 @@ function qualityMenuFallback(videoId, startSeconds, wasPaused) {
   }, 400);
 
   setTimeout(() => {
+    if (!isCurrent()) return;
     const video = getMediaElement();
     if (!video) return;
     if (wasPaused) {
       try { video.pause(); } catch (err) { /* ignore */ }
     } else {
-      video.play().catch(() => {});
+      resumePlayback(video);
     }
   }, 600);
 
   setTimeout(() => {
+    if (!isCurrent()) return;
     const video = getMediaElement();
     if (!video) return;
     const src = video.currentSrc || video.getAttribute('src') || video.src || '';
-    if (!src || (audioState.url && src === audioState.url)) {
+    const audioUrl = audioState.url || video.dataset.yaoAudioUrl || '';
+    if (!src || (audioUrl && src === audioUrl)) {
       logInfo('quality menu did not restore video; retrying player reload');
       reloadVideoInPlayer(videoId, startSeconds, wasPaused);
     }
@@ -1133,13 +1254,19 @@ function qualityMenuFallback(videoId, startSeconds, wasPaused) {
 function restoreVideoPlayback() {
   const releaseBlocking = reportActivity(false);
   const video = getMediaElement();
-  if (!video) return;
   const videoId = getCurrentVideoId();
-  const time = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  const time = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
   const wasPausedByExtension = pausedByUsFor === videoId;
-  const wasPaused = video.paused && !wasPausedByExtension;
+  const wasPaused = !video || (video.paused && !wasPausedByExtension);
 
   cancelPendingAudioWork();
+  audioState = emptyAudioState(videoId);
+  recovery = emptyRecovery(videoId);
+  failedVideoId = null;
+  failedReason = null;
+  fallbackNoticeId = null;
+  syncButtons();
+  if (!video) return;
 
   Promise.resolve(releaseBlocking).finally(() => {
     if (audioOnly || !videoId || videoId !== getCurrentVideoId()) return;
@@ -1229,6 +1356,9 @@ function recoverAudioSource(videoId, reason) {
     if (recovery.videoId !== videoId) return;
     recovery.inFlight = false;
     if (ok) {
+      recovery.attempts = 0;
+      recovery.lastAttemptAt = 0;
+      recovery.resumePlayback = false;
       logInfo('audio recovery succeeded for', videoId);
       return;
     }
@@ -1282,6 +1412,8 @@ function handleMediaIssue(kind) {
 // ---------------------------------------------------------------------------
 
 function resetVideoContext(videoId) {
+  cancelGestureWait();
+  qualityMenuToken++;
   generation++;
   resolvingVideoId = null;
   failedVideoId = null;
@@ -1378,56 +1510,94 @@ document.addEventListener('progress', (event) => {
 }, true);
 
 function installVisibilityOverride() {
+  const hiddenGetter = () => false;
+  const stateGetter = () => 'visible';
+
   try {
     document.addEventListener('visibilitychange', (event) => event.stopImmediatePropagation(), true);
-    Object.defineProperty(Document.prototype, 'hidden', {
-      get() { return false; },
-      enumerable: true,
-      configurable: true,
-    });
-    Object.defineProperty(Document.prototype, 'visibilityState', {
-      get() { return 'visible'; },
-      enumerable: true,
-      configurable: true,
-    });
   } catch (err) { /* ignore */ }
-}
 
-function installMediaSessionGuard() {
+  const defineOn = (proto, win) => {
+    if (!proto) return;
+    try {
+      const hidden = win && typeof exportFunction === 'function'
+        ? exportFunction(hiddenGetter, win)
+        : hiddenGetter;
+      const state = win && typeof exportFunction === 'function'
+        ? exportFunction(stateGetter, win)
+        : stateGetter;
+      Object.defineProperty(proto, 'hidden', {
+        get: hidden,
+        enumerable: true,
+        configurable: true,
+      });
+      Object.defineProperty(proto, 'visibilityState', {
+        get: state,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch (err) { /* ignore */ }
+  };
+
+  // Content-script realm (harmless) and the actual page realm so YouTube
+  // itself observes visible/visibleState while the tab is hidden.
+  try { defineOn(Document.prototype, null); } catch (err) { /* ignore */ }
   try {
-    if (navigator.mediaSession && typeof navigator.mediaSession.setActionHandler === 'function') {
-      navigator.mediaSession.setActionHandler('pause', () => {});
+    const pageWindow = window.wrappedJSObject;
+    if (pageWindow && pageWindow.Document) {
+      defineOn(pageWindow.Document.prototype, pageWindow);
     }
   } catch (err) { /* ignore */ }
 }
 
 function installDialogAutoDismiss() {
-  const selectors = [
-    '#confirm-button',
-    '#player-error-message-container button',
-    '.dialog-flex-button',
-    '.notification-action-response-text',
+  const rules = [
+    {
+      selector: '#confirm-button',
+      container: 'yt-confirm-dialog-renderer, ytd-confirm-dialog-renderer, tp-yt-paper-dialog',
+    },
+    {
+      selector: '#player-error-message-container button',
+      container: '#player-error-message-container',
+    },
+    {
+      selector: '.dialog-flex-button',
+      container: 'yt-confirm-dialog-renderer, ytd-confirm-dialog-renderer, tp-yt-paper-dialog, .dialog-container',
+    },
+    {
+      selector: '.notification-action-response-text',
+      container: 'yt-notification-action-renderer, ytd-notification-action-renderer, tp-yt-paper-toast, .notification-container',
+    },
   ];
   const lastClicks = new Map();
+  let scanTimer = null;
 
   const scan = () => {
+    scanTimer = null;
     const now = Date.now();
-    for (const selector of selectors) {
-      const element = document.querySelector(selector);
-      if (!element || element.disabled) continue;
-      if (now - (lastClicks.get(selector) || 0) < 4000) continue;
-      lastClicks.set(selector, now);
+    for (const rule of rules) {
+      const element = document.querySelector(rule.selector);
+      if (!element || element.disabled || element.getAttribute('aria-disabled') === 'true') continue;
+      if (!element.closest(rule.container)) continue;
+      if (!element.getClientRects().length) continue;
+      if (now - (lastClicks.get(rule.selector) || 0) < 4000) continue;
+      lastClicks.set(rule.selector, now);
       try {
         element.click();
-        logInfo('auto-dismissed dialog:', selector);
+        logInfo('auto-dismissed dialog:', rule.selector);
       } catch (err) { /* ignore */ }
     }
+  };
+
+  const scheduleScan = () => {
+    if (scanTimer) return;
+    scanTimer = setTimeout(scan, 250);
   };
 
   const startObserving = () => {
     if (!document.body) return;
     scan();
-    const observer = new MutationObserver(scan);
+    const observer = new MutationObserver(scheduleScan);
     observer.observe(document.body, { childList: true, subtree: true });
   };
 
@@ -1451,7 +1621,6 @@ window.addEventListener('popstate', handleNavigation, true);
 window.addEventListener('pagehide', () => reportActivity(false), true);
 
 installVisibilityOverride();
-installMediaSessionGuard();
 installDialogAutoDismiss();
 
 loadStoredFlag().then(() => {
