@@ -31,8 +31,20 @@ A Firefox extension (Manifest V3) that plays YouTube videos as audio-only to sav
 ## Notes
 
 - Temporary add-ons are removed when the browser restarts.
-- Live streams without separate audio formats are not supported.
 - If YouTube returns only SABR streams without direct audio URLs, the extension uses its player API fallback.
+
+## Known limitations
+
+The extension tries the page's player response, then custom VisionOS and iOS player requests, and selects from audio formats that have a direct URL or a `signatureCipher` it can decipher. It does not try every possible extraction approach:
+
+- Only VisionOS and iOS are used as fallback clients. Android, TVHTML5, MWEB, and embedded clients sometimes expose usable URLs when Apple clients do not, although some now require PO tokens or attestation.
+- HLS and DASH manifest URLs (`streamingData.hlsManifestUrl` / `dashManifestUrl`) are ignored. Some live streams have no separate audio entry in `adaptiveFormats` but may provide an audio rendition through a manifest.
+- Only formats whose `mimeType` starts with `audio/` are considered. Videos with only muxed (audio+video) progressive formats are rejected as having no audio; using one would restore sound but would also download video.
+- Recovery retries the same deterministic format/track/client selection rather than rotating to another audio format or skipping a failing itag/track.
+- URLs with the `n` throttling parameter are used unmodified if no unthrottled URL exists, which can cause stalls or slow playback.
+- Legacy `format.cipher` is not handled, and the `signatureCipher` decipher relies on parsing `base.js` with regular expressions that can break when YouTube changes its player code.
+- Rentals/DRM-protected, region-restricted, sign-in-restricted, or genuinely silent videos with no audio track have no usable audio stream to extract and will fall back to normal video playback.
+- The `no-audio-formats` failure reason currently combines "response has zero audio formats" (likely genuinely silent/unavailable) with "audio formats exist but have no direct URL/cipher" (often SABR-only and potentially recoverable). Detailed logging of raw audio format counts and available URL fields would distinguish these cases.
 
 ## Options
 

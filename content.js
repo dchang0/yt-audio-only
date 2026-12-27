@@ -35,8 +35,13 @@ function logWarn(...args) {
 let audioOnly = false;
 let storedAudioOnly = false;
 let dataSavedBytes = 0;
+let pendingSavedBytesReport = 0;
+let lastSavedSampleWall = 0;
+let lastSavedSampleMedia = 0;
 let storageLoaded = false;
 let reportedActive = false;
+let reportedActivityPromise = Promise.resolve();
+let reportedActivityToken = 0;
 let fallbackNoticeId = null;
 
 let lastVideoId = null;
@@ -63,6 +68,8 @@ function emptyAudioState(videoId = null) {
     videoId,
     url: null,
     itag: null,
+    bitrate: null,
+    videoBitrate: 0,
     trackId: null,
     trackName: null,
     playerTrackId: null,
@@ -138,17 +145,21 @@ function hasPlayerContext() {
 
 function reportActivity(active) {
   const next = active === true;
-  if (next === reportedActive) return Promise.resolve();
+  if (next === reportedActive) return reportedActivityPromise;
   reportedActive = next;
+  const token = ++reportedActivityToken;
+  let pending;
   try {
-    const pending = browser.runtime.sendMessage({ type: 'yao-activity', active: next });
-    if (pending && typeof pending.catch === 'function') {
-      return pending.catch(() => { reportedActive = null; });
-    }
+    pending = browser.runtime.sendMessage({ type: 'yao-activity', active: next });
   } catch (err) {
-    reportedActive = null;
+    if (token === reportedActivityToken) reportedActive = null;
+    reportedActivityPromise = Promise.resolve();
+    return reportedActivityPromise;
   }
-  return Promise.resolve();
+  reportedActivityPromise = Promise.resolve(pending)
+    .catch(() => { if (token === reportedActivityToken) reportedActive = null; })
+    .then(() => {});
+  return reportedActivityPromise;
 }
 
 function showToast(message) {
@@ -228,6 +239,64 @@ function formatDataSize(bytes) {
     unit++;
   }
   return `${size >= 100 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
+}
+
+function flushSavedBytesReport() {
+  const amount = Math.floor(pendingSavedBytesReport);
+  if (amount <= 0) return;
+  pendingSavedBytesReport -= amount;
+  try {
+    const pending = browser.runtime.sendMessage({ type: 'yao-data-saved', bytes: amount });
+    if (pending && typeof pending.catch === 'function') {
+      pending.catch(() => { pendingSavedBytesReport += amount; });
+    }
+  } catch (err) {
+    pendingSavedBytesReport += amount;
+  }
+}
+
+function resetSavedTracking() {
+  lastSavedSampleWall = 0;
+  lastSavedSampleMedia = 0;
+  flushSavedBytesReport();
+}
+
+function recordPlaybackSavings(video) {
+  if (!video || video !== getMediaElement() || !audioOnly || !videoUsesAudioSource(video)) {
+    resetSavedTracking();
+    return;
+  }
+  if (video.paused || video.seeking || video.ended) {
+    lastSavedSampleWall = 0;
+    lastSavedSampleMedia = video.currentTime;
+    flushSavedBytesReport();
+    return;
+  }
+
+  const mediaTime = video.currentTime;
+  const now = Date.now();
+  if (!lastSavedSampleWall) {
+    lastSavedSampleWall = now;
+    lastSavedSampleMedia = mediaTime;
+    return;
+  }
+
+  const wallDelta = (now - lastSavedSampleWall) / 1000;
+  const mediaDelta = mediaTime - lastSavedSampleMedia;
+  lastSavedSampleWall = now;
+  lastSavedSampleMedia = mediaTime;
+  if (!(mediaDelta > 0)) return;
+
+  const rate = Number(video.playbackRate) || 1;
+  if (mediaDelta > Math.max(wallDelta * Math.max(1, rate) * 2, 2)) return;
+
+  const audioBitrate = Number(audioState.bitrate) || 128000;
+  const videoBitrate = Number(audioState.videoBitrate) || 0;
+  const savedBps = videoBitrate - audioBitrate;
+  if (!(savedBps > 0)) return;
+
+  pendingSavedBytesReport += (mediaDelta * savedBps) / 8;
+  if (pendingSavedBytesReport >= 1024) flushSavedBytesReport();
 }
 
 function syncButtons() {
@@ -833,13 +902,46 @@ function failResolution(videoId, reason, fatal) {
   failedVideoId = videoId;
   failedReason = fatal ? 'fatal' : reason;
   logWarn('audio resolution failed:', videoId, reason);
+  if (fatal) {
+    // Release video blocking and reload normal playback. This also recovers
+    // from a player error if the page tried to fetch video before we knew
+    // whether a usable audio stream existed.
+    fallbackToVideoPlayback(videoId, reason);
+    return;
+  }
   reportActivity(false);
   resumeIfWePaused(videoId);
-  if (fatal) {
-    fallbackNoticeId = videoId;
-    syncButtons();
-    showToast('Audio-only could not start for this video. Using normal video.');
+}
+
+function estimateVideoBitrate(response) {
+  const streaming = response?.streamingData;
+  if (!streaming) return 0;
+  const formats = [].concat(streaming.adaptiveFormats || [], streaming.formats || []);
+  const candidates = [];
+  for (const format of formats) {
+    if (typeof format.mimeType !== 'string' || !format.mimeType.startsWith('video/')) continue;
+    let bps = Number(format.bitrate) || 0;
+    if (!(bps > 0)) {
+      const length = Number(format.contentLength);
+      const durationMs = Number(format.approxDurationMs);
+      if (length > 0 && durationMs > 0) bps = (length * 8) / (durationMs / 1000);
+    }
+    if (!(bps > 0)) continue;
+    candidates.push({ bps, height: Number(format.height) || 0 });
   }
+  if (!candidates.length) return 0;
+
+  // Prefer a typical up-to-1080p stream and use the most efficient codec at
+  // that resolution so the estimate stays conservative.
+  const capped = candidates.filter((item) => item.height > 0 && item.height <= 1080);
+  const pool = capped.length ? capped : candidates;
+  let best = null;
+  for (const item of pool) {
+    if (!best || item.height > best.height || (item.height === best.height && item.bps < best.bps)) {
+      best = item;
+    }
+  }
+  return best ? best.bps : 0;
 }
 
 async function resolveAudioSource(videoId) {
@@ -946,6 +1048,8 @@ async function resolveAudioSource(videoId) {
     videoId,
     url: audioUrl,
     itag: chosen.itag,
+    bitrate: chosen.bitrate,
+    videoBitrate: estimateVideoBitrate(response),
     trackId: chosen.track?.id || null,
     trackName: chosen.track?.name || null,
     playerTrackId: playerTrack.id || null,
@@ -953,7 +1057,7 @@ async function resolveAudioSource(videoId) {
     resolvedAt: Date.now(),
   };
   resolvingVideoId = null;
-  logInfo(`audio source ready: itag=${chosen.itag} bitrate=${chosen.bitrate || '?'} track=${trackLabel} via=${origin}${urlHasN(audioUrl) ? ' (n-throttled)' : ''}`);
+  logInfo(`audio source ready: itag=${chosen.itag} bitrate=${chosen.bitrate || '?'} videoBitrate=${audioState.videoBitrate || '?'} track=${trackLabel} via=${origin}${urlHasN(audioUrl) ? ' (n-throttled)' : ''}`);
 
   if (audioOnly && getCurrentVideoId() === videoId) {
     if (recovery.videoId === videoId && recovery.resumePlayback) {
@@ -1054,6 +1158,7 @@ function resumePlayback(video) {
 function applyAudioSource(videoId) {
   const video = getMediaElement();
   if (!video || audioState.videoId !== videoId || !audioState.url) return;
+  reportActivity(true);
 
   if (videoUsesAudioSource(video)) {
     pausedByUsFor = null;
@@ -1074,6 +1179,7 @@ function applyAudioSource(videoId) {
     }
   }, { once: true });
 
+  resetSavedTracking();
   video.dataset.yaoAudioUrl = audioState.url;
   video.src = audioState.url;
   video.load();
@@ -1128,7 +1234,6 @@ function startAudioFlow(videoId, force = false) {
   if (!audioOnly || !videoId) return;
   if (!hasPlayerContext()) return;
   if (failedVideoId === videoId && !force) return;
-  reportActivity(true);
   if (audioState.videoId === videoId && audioState.url) {
     applyAudioSource(videoId);
     return;
@@ -1252,6 +1357,7 @@ function qualityMenuFallback(videoId, startSeconds, wasPaused) {
 }
 
 function restoreVideoPlayback() {
+  resetSavedTracking();
   const releaseBlocking = reportActivity(false);
   const video = getMediaElement();
   const videoId = getCurrentVideoId();
@@ -1293,6 +1399,7 @@ function restoreVideoPlayback() {
 }
 
 function fallbackToVideoPlayback(videoId, reason) {
+  const releaseBlocking = reportActivity(false);
   if (videoId !== getCurrentVideoId()) return;
   logWarn(`audio-only unavailable for ${videoId} (${reason}); reverting to normal video`);
   failedVideoId = videoId;
@@ -1301,14 +1408,17 @@ function fallbackToVideoPlayback(videoId, reason) {
   resolvingVideoId = null;
   clearStallTimer();
   clearRecoveryTimer();
+  recovery.inFlight = false;
+  recovery.resumePlayback = false;
   audioState = emptyAudioState(videoId);
   syncButtons();
   showToast('Audio-only is unavailable for this video. Playing normal video.');
 
   const video = getMediaElement();
   const time = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
-  const wasPaused = !video || video.paused;
-  const releaseBlocking = reportActivity(false);
+  const wasPausedByExtension = pausedByUsFor === videoId;
+  const wasPaused = !video || (video.paused && !wasPausedByExtension);
+  pausedByUsFor = null;
   Promise.resolve(releaseBlocking).finally(() => {
     if (videoId !== getCurrentVideoId()) return;
     if (!reloadVideoInPlayer(videoId, time, wasPaused)) {
@@ -1412,6 +1522,7 @@ function handleMediaIssue(kind) {
 // ---------------------------------------------------------------------------
 
 function resetVideoContext(videoId) {
+  resetSavedTracking();
   cancelGestureWait();
   qualityMenuToken++;
   generation++;
@@ -1494,6 +1605,9 @@ function onMediaActivity(event) {
 // Wiring
 // ---------------------------------------------------------------------------
 
+document.addEventListener('timeupdate', (event) => {
+  if (event.target && event.target.tagName === 'VIDEO') recordPlaybackSavings(event.target);
+}, true);
 document.addEventListener('play', onMediaActivity, true);
 document.addEventListener('playing', onMediaActivity, true);
 document.addEventListener('error', (event) => {

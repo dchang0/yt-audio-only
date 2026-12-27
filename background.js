@@ -24,6 +24,7 @@ let pendingSavedBytes = 0;
 let savedBytesFlushTimer = null;
 let savedBytesWriteCount = 0;
 let savedBytesSaveChain = Promise.resolve();
+const countedFullLengthKeys = new Set();
 
 // tabId -> Set of active frameIds that currently need video blocking.
 const activeFrames = new Map();
@@ -108,9 +109,16 @@ browser.runtime.onInstalled.addListener(({ reason }) => {
   }).catch(() => {});
 });
 
-// Content scripts tell the background when a frame needs video requests blocked.
+// Content scripts tell the background when a frame needs video requests blocked
+// and report estimated bytes saved during audio-only playback.
 browser.runtime.onMessage.addListener((message, sender) => {
-  if (!message || message.type !== 'yao-activity') return undefined;
+  if (!message) return undefined;
+  if (message.type === 'yao-data-saved') {
+    const bytes = Number(message.bytes);
+    if (Number.isFinite(bytes) && bytes > 0) addSavedBytes(bytes);
+    return Promise.resolve({ ok: true });
+  }
+  if (message.type !== 'yao-activity') return undefined;
   const tabId = sender.tab?.id;
   if (typeof tabId !== 'number' || tabId < 0) return Promise.resolve({ ok: false });
 
@@ -156,19 +164,32 @@ function isYouTubeDocument(details) {
 function estimateBlockedBytes(url) {
   try {
     const parsed = new URL(url);
+    const clen = Number(parsed.searchParams.get('clen'));
+    const totalLength = Number.isFinite(clen) && clen > 0 ? clen : 0;
     const range = parsed.searchParams.get('range');
     if (range) {
-      const match = /^(\d+)-(\d+)$/.exec(range);
+      const match = /^(\d+)-(\d*)$/.exec(range);
       if (match) {
         const start = Number(match[1]);
-        const end = Number(match[2]);
+        const end = match[2] ? Number(match[2]) : totalLength - 1;
         if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
           return end - start + 1;
         }
       }
     }
-    const length = Number(parsed.searchParams.get('clen'));
-    if (Number.isFinite(length) && length > 0) return length;
+    // Without a byte range, clen describes the whole media file. Count it
+    // only once per format so repeated blocked requests do not multiply it.
+    if (totalLength > 0) {
+      const key = [
+        parsed.searchParams.get('id') || '',
+        parsed.searchParams.get('itag') || '',
+        totalLength,
+      ].join('|');
+      if (countedFullLengthKeys.has(key)) return 0;
+      if (countedFullLengthKeys.size >= 1000) countedFullLengthKeys.clear();
+      countedFullLengthKeys.add(key);
+      return totalLength;
+    }
   } catch (err) { /* ignore */ }
   return 0;
 }
