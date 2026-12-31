@@ -39,7 +39,7 @@ let pendingSavedBytesReport = 0;
 let lastSavedSampleWall = 0;
 let lastSavedSampleMedia = 0;
 let storageLoaded = false;
-let reportedActive = false;
+let reportedActive = null;
 let reportedActivityPromise = Promise.resolve();
 let reportedActivityToken = 0;
 let fallbackNoticeId = null;
@@ -1418,9 +1418,20 @@ function fallbackToVideoPlayback(videoId, reason) {
   const time = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
   const wasPausedByExtension = pausedByUsFor === videoId;
   const wasPaused = !video || (video.paused && !wasPausedByExtension);
+  const usedAudioSource = videoUsesAudioSource(video);
+  const hadNormalSource = !!(video && !usedAudioSource && !video.error &&
+    (video.currentSrc || video.getAttribute('src') || video.src));
   pausedByUsFor = null;
   Promise.resolve(releaseBlocking).finally(() => {
     if (videoId !== getCurrentVideoId()) return;
+    const current = getMediaElement();
+    const errorVisible = Array.from(document.querySelectorAll('.ytp-error, #player-error-message-container'))
+      .some((element) => element.getClientRects().length > 0);
+    if (hadNormalSource && current && !current.error && !errorVisible) {
+      logInfo('resuming existing normal video after audio-only failure');
+      if (!wasPaused) resumePlayback(current);
+      return;
+    }
     if (!reloadVideoInPlayer(videoId, time, wasPaused)) {
       qualityMenuFallback(videoId, time, wasPaused);
     }
@@ -1522,6 +1533,10 @@ function handleMediaIssue(kind) {
 // ---------------------------------------------------------------------------
 
 function resetVideoContext(videoId) {
+  // Stop blocking video for the previous video while the new one is resolved.
+  // Otherwise a new video with no usable audio stream can have its video
+  // requests cancelled, leaving YouTube in its player-error state.
+  reportActivity(false);
   resetSavedTracking();
   cancelGestureWait();
   qualityMenuToken++;
@@ -1734,8 +1749,14 @@ document.addEventListener('yt-page-data-updated', handleNavigation, true);
 window.addEventListener('popstate', handleNavigation, true);
 window.addEventListener('pagehide', () => reportActivity(false), true);
 
+// Clear any stale per-frame blocking state left by a previous page load.
+reportActivity(false);
 installVisibilityOverride();
 installDialogAutoDismiss();
+
+document.addEventListener('yt-navigate-start', () => {
+  reportActivity(false);
+}, true);
 
 loadStoredFlag().then(() => {
   ensureToggleButton();
